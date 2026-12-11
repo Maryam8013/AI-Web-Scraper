@@ -62,6 +62,34 @@ def _clean_title(value):
     return value
 
 
+_DESCRIPTION_SKIP_TAGS = {"a", "button", "li", "nav", "script", "style"}
+_DESCRIPTION_SKIP_TEXT = {"description", "details", "product description", "overview"}
+
+
+def _find_description_block(soup):
+    """Look for an actual on-page product description (often in a tab/section
+    labeled "Description"), which is usually more specific and accurate than
+    the page's generic SEO <meta name="description"> tag."""
+    seen = set()
+    candidates = []
+    for attr in ("id", "class"):
+        for node in soup.find_all(attrs={attr: re.compile("description", re.I)}):
+            if id(node) not in seen:
+                seen.add(id(node))
+                candidates.append(node)
+    # A wrapper div (e.g. "description-and-detail") can match too, alongside the
+    # specific description block nested inside it. Try the most specific
+    # (deepest) matches first so we don't grab the whole wrapper's text.
+    candidates.sort(key=lambda n: len(list(n.parents)), reverse=True)
+    for node in candidates:
+        if node.name in _DESCRIPTION_SKIP_TAGS:
+            continue
+        text = _normalize_text(node.get_text(" ", strip=True))
+        if len(text) >= 20 and text.lower() not in _DESCRIPTION_SKIP_TEXT:
+            return text
+    return ""
+
+
 def _vendor_from_url(page_url):
     if not page_url:
         return ""
@@ -117,11 +145,14 @@ def _heuristic_extract(page_html, page_url=""):
         title = soup.title.string
     title = _clean_title(title)
 
-    dtag = soup.find("meta", attrs={"name": "description"}) or soup.find(
-        "meta", attrs={"property": "og:description"}
-    )
-    if dtag and dtag.get("content"):
-        desc = dtag.get("content")
+    desc = _find_description_block(soup)
+    desc_is_specific = bool(desc)
+    if not desc:
+        dtag = soup.find("meta", attrs={"name": "description"}) or soup.find(
+            "meta", attrs={"property": "og:description"}
+        )
+        if dtag and dtag.get("content"):
+            desc = dtag.get("content")
     if not desc:
         pdesc = soup.find(id="product_description")
         if pdesc:
@@ -184,6 +215,7 @@ def _heuristic_extract(page_html, page_url=""):
         "sku": sku,
         "price": price,
     }
+    result["description_is_specific"] = desc_is_specific
     result["shopify"]["title"] = title
     result["shopify"]["body_html"] = desc
     result["shopify"]["vendor"] = vendor
@@ -239,7 +271,11 @@ def _merge_primary_with_fallback(primary, fallback):
 # by run_rules.py, since here we don't know the site's shape in advance.
 _GENERIC_FIELD_HINTS = {
     "title": "the product's name/title",
-    "description": "the product description",
+    "description": (
+        "the specific, visible on-page product description (often inside a "
+        "'Description' tab or section) — NOT the generic SEO <meta name=description> "
+        "tag, which is usually boilerplate repeated across many products"
+    ),
     "vendor": "the brand or manufacturer",
     "sku": "a SKU, product ID or model number",
     "price": "the current price, as text",
@@ -299,6 +335,11 @@ Rules:
 - Keep all extracted fields in dynamic_attributes.
 - Do not invent values; unknown => "".
 - Map semantically to shopify fields when possible.
+- For body_html/description: if the extracted "description" value looks like generic
+  boilerplate (it repeats the title/SKU/brand in a templated way, e.g. "Shop <brand>
+  online for ..."), but the page text below contains a more specific, human-written
+  product description (e.g. under a "Description" heading or tab), use that specific
+  one instead — it is almost always more accurate than a generic SEO meta description.
 - Return JSON only.
 
 Extraction plan:
@@ -360,6 +401,17 @@ Page text (trimmed):
         ai_result["shopify"]["variant_price"] = _normalize_text(
             dyn.get("price") or dyn.get("amount") or dyn.get("cost") or ""
         )
+
+    # The heuristic's description search specifically targets a narrow
+    # "Description"-labeled block (see _find_description_block) and is more
+    # reliable than a CSS selector the LLM wrote on the fly, which can grab a
+    # wider wrapper (e.g. a details+description tab container). When the
+    # heuristic found such a specific block, prefer it outright.
+    if heuristic.get("description_is_specific"):
+        specific_desc = _normalize_text(heuristic["shopify"]["body_html"])
+        if specific_desc:
+            ai_result["shopify"]["body_html"] = specific_desc
+            ai_result["dynamic_attributes"]["description"] = specific_desc
 
     ai_result["extraction_plan"] = plan
     return _merge_primary_with_fallback(ai_result, heuristic)
