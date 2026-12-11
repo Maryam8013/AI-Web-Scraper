@@ -1,0 +1,4 @@
+site_id,run,rules_identical_to_run1,field_count,fields_changed_vs_run1,total_field_slots,pct_fields_changed
+books,1,True,5,0,25,0.0
+books,2,True,5,0,25,0.0
+books,3,False,5,0,25,0.0

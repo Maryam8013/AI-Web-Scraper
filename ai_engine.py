@@ -4,7 +4,12 @@ import re
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from groq import Groq
+
+import rules_engine
+
+load_dotenv()
 
 
 def _extract_json_block(text):
@@ -190,101 +195,11 @@ def _heuristic_extract(page_html, page_url=""):
 
 def _call_llm(client, prompt, temperature=0.1):
     completion = client.chat.completions.create(
-        model="llama-3.1-8b-instant",
+        model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": prompt}],
         temperature=temperature,
     )
     return completion.choices[0].message.content
-
-
-def _normalize_plan(plan):
-    if not isinstance(plan, dict):
-        return {"entity_type": "record", "fields": []}
-    fields = plan.get("fields", [])
-    if not isinstance(fields, list):
-        fields = []
-    normalized_fields = []
-    for field in fields:
-        if not isinstance(field, dict):
-            continue
-        normalized_fields.append(
-            {
-                "name": _normalize_text(field.get("name", "")),
-                "selectors": field.get("selectors", []) if isinstance(field.get("selectors"), list) else [],
-                "table_headers": field.get("table_headers", [])
-                if isinstance(field.get("table_headers"), list)
-                else [],
-                "regex": _normalize_text(field.get("regex", "")),
-                "attr": _normalize_text(field.get("attr", "text")) or "text",
-            }
-        )
-    return {
-        "entity_type": _normalize_text(plan.get("entity_type", "record")) or "record",
-        "fields": [f for f in normalized_fields if f["name"]],
-    }
-
-
-def _extract_by_table_headers(soup, headers):
-    wanted = [h.lower() for h in headers if _normalize_text(h)]
-    if not wanted:
-        return ""
-    for row in soup.select("table tr"):
-        th = row.find("th")
-        td = row.find("td")
-        if not th or not td:
-            continue
-        key = _normalize_text(th.get_text()).lower()
-        if any(h in key for h in wanted):
-            return _normalize_text(td.get_text())
-    return ""
-
-
-def _extract_from_field(soup, full_text, field):
-    for selector in field.get("selectors", []):
-        try:
-            node = soup.select_one(selector)
-        except Exception:
-            node = None
-        if node:
-            attr = field.get("attr", "text")
-            if attr != "text" and node.has_attr(attr):
-                value = _normalize_text(node.get(attr))
-            elif attr == "text":
-                value = _normalize_text(node.get_text(" ", strip=True))
-            else:
-                value = _normalize_text(node.get_text(" ", strip=True))
-            if value:
-                return value
-
-    by_table = _extract_by_table_headers(soup, field.get("table_headers", []))
-    if by_table:
-        return by_table
-
-    regex = field.get("regex", "")
-    if regex:
-        try:
-            m = re.search(regex, full_text, flags=re.IGNORECASE)
-            if m:
-                return _normalize_text(m.group(1) if m.groups() else m.group(0))
-        except re.error:
-            pass
-    return ""
-
-
-def _extract_with_bs(page_html, plan):
-    if not page_html:
-        return {}
-    soup = BeautifulSoup(page_html, "html.parser")
-    full_text = soup.get_text(" ", strip=True)
-    out = {}
-    for field in plan.get("fields", []):
-        name = field.get("name", "")
-        if not name:
-            continue
-        value = _extract_from_field(soup, full_text, field)
-        if value:
-            out[name] = value
-    return out
 
 
 def _merge_primary_with_fallback(primary, fallback):
@@ -319,7 +234,24 @@ def _merge_primary_with_fallback(primary, fallback):
     return merged
 
 
+# Generic field hints for the ad-hoc, single-URL flow (Flask app / cli.py).
+# This is intentionally broader than the fixed 5-field evaluation schema used
+# by run_rules.py, since here we don't know the site's shape in advance.
+_GENERIC_FIELD_HINTS = {
+    "title": "the product's name/title",
+    "description": "the product description",
+    "vendor": "the brand or manufacturer",
+    "sku": "a SKU, product ID or model number",
+    "price": "the current price, as text",
+}
+
+
 def extract_product_data(page_text, page_html="", page_url=""):
+    """One-shot extraction for a single page: generate a plan, apply it with
+    BeautifulSoup, then ask the LLM to map the results onto Shopify fields.
+    Used by the Flask app and cli.py. The evaluation pipeline (run_rules.py)
+    calls rules_engine.generate_rules/apply_rules directly instead, so it can
+    reuse one plan across many pages without repeating the LLM call."""
     heuristic = _heuristic_extract(page_html, page_url)
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
@@ -330,53 +262,18 @@ def extract_product_data(page_text, page_html="", page_url=""):
 
     client = Groq(api_key=api_key)
 
-    # Prompt 1: analyze site structure and propose extraction plan.
-    plan_prompt = f"""
-Analyze this webpage and infer a field extraction plan for BeautifulSoup.
-Output valid JSON only.
-
-Required JSON schema:
-{{
-  "entity_type": "product|article|listing|profile|record",
-  "fields": [
-    {{
-      "name": "field_name_snake_case",
-      "selectors": ["css.selector1", "css.selector2"],
-      "table_headers": ["header label 1", "header label 2"],
-      "regex": "optional regex with capture group for value",
-      "attr": "text|content|href|src|value"
-    }}
-  ]
-}}
-
-Rules:
-- Include only fields likely present on this page.
-- Prefer robust selectors over brittle nth-child selectors.
-- Include canonical product fields when present (title, description, price, sku, vendor/brand).
-- Return JSON only.
-
-URL:
-{page_url}
-
-Page text (trimmed):
-{page_text[:15000]}
-
-Page HTML (trimmed):
-{page_html[:18000]}
-"""
-
-    default_plan = {"entity_type": "record", "fields": []}
     try:
-        raw_plan = _call_llm(client, plan_prompt, temperature=0.0)
-        plan = _normalize_plan(_safe_json_load(raw_plan, default_plan))
+        plan, _usage, _elapsed = rules_engine.generate_rules(
+            page_html, page_text, page_url, field_hints=_GENERIC_FIELD_HINTS
+        )
     except Exception:
-        plan = default_plan
+        plan = {"entity_type": "record", "fields": []}
 
-    bs_fields = _extract_with_bs(page_html, plan)
+    bs_fields = rules_engine.apply_rules(page_html, plan)
     if not bs_fields and isinstance(heuristic.get("dynamic_attributes"), dict):
         bs_fields = dict(heuristic["dynamic_attributes"])
 
-    # Prompt 2: normalize final data from extracted values.
+    # Second LLM call: normalize the extracted values onto fixed Shopify fields.
     finalize_prompt = f"""
 You are given:
 1) A page-analysis extraction plan.

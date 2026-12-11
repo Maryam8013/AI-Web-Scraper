@@ -1,7 +1,10 @@
+from dotenv import load_dotenv
 from flask import Flask, render_template, request, send_file
 from scraper import scrape_page
 from ai_engine import extract_product_data
 from shopify_export import to_shopify_csv
+
+load_dotenv()
 
 app = Flask(__name__)
 

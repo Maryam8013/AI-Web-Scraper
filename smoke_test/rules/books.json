@@ -1,0 +1,50 @@
+{
+  "entity_type": "product",
+  "fields": [
+    {
+      "name": "title",
+      "selectors": [
+        "div.product_main > h1"
+      ],
+      "table_headers": [],
+      "regex": "",
+      "attr": "text"
+    },
+    {
+      "name": "price",
+      "selectors": [
+        "p.price_color"
+      ],
+      "table_headers": [],
+      "regex": "",
+      "attr": "text"
+    },
+    {
+      "name": "currency",
+      "selectors": [
+        "p.price_color"
+      ],
+      "table_headers": [],
+      "regex": "^([^\\d\\s]+)",
+      "attr": "text"
+    },
+    {
+      "name": "availability",
+      "selectors": [
+        "p.instock.availability"
+      ],
+      "table_headers": [],
+      "regex": "",
+      "attr": "text"
+    },
+    {
+      "name": "image_url",
+      "selectors": [
+        "#product_gallery img"
+      ],
+      "table_headers": [],
+      "regex": "",
+      "attr": "src"
+    }
+  ]
+}

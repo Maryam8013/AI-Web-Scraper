@@ -1,0 +1,8 @@
+flask
+beautifulsoup4
+groq
+pandas
+playwright
+requests
+python-dotenv
+matplotlib
