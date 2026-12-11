@@ -134,14 +134,26 @@ def _heuristic_extract(page_html, page_url=""):
     sku = ""
     price = ""
 
-    og_title = soup.find("meta", attrs={"property": "og:title"})
-    if og_title and og_title.get("content"):
-        title = og_title.get("content")
-    if not title:
-        h1 = soup.find("h1")
-        if h1:
-            title = h1.get_text(" ", strip=True)
-    if not title and soup.title and soup.title.string:
+    h1_node = soup.find("h1")
+    h1_text = _normalize_text(h1_node.get_text(" ", strip=True)) if h1_node else ""
+
+    og_title_node = soup.find("meta", attrs={"property": "og:title"})
+    og_title_text = _normalize_text(og_title_node.get("content")) if og_title_node and og_title_node.get("content") else ""
+
+    # Some sites share one generic og:title across many pages (a catalog-wide
+    # tagline) and only the <h1> is actually specific to this page. If the two
+    # don't relate to each other at all, trust the more specific h1 instead.
+    title_og_mismatch = bool(
+        h1_text and og_title_text and h1_text.lower() not in og_title_text.lower()
+        and og_title_text.lower() not in h1_text.lower()
+    )
+    if title_og_mismatch:
+        title = h1_text
+    elif og_title_text:
+        title = og_title_text
+    elif h1_text:
+        title = h1_text
+    elif soup.title and soup.title.string:
         title = soup.title.string
     title = _clean_title(title)
 
@@ -216,6 +228,7 @@ def _heuristic_extract(page_html, page_url=""):
         "price": price,
     }
     result["description_is_specific"] = desc_is_specific
+    result["title_is_specific"] = title_og_mismatch
     result["shopify"]["title"] = title
     result["shopify"]["body_html"] = desc
     result["shopify"]["vendor"] = vendor
@@ -412,6 +425,14 @@ Page text (trimmed):
         if specific_desc:
             ai_result["shopify"]["body_html"] = specific_desc
             ai_result["dynamic_attributes"]["description"] = specific_desc
+
+    # Same idea for title: some sites share one generic og:title across many
+    # pages while the <h1> is the real, specific product name.
+    if heuristic.get("title_is_specific"):
+        specific_title = _normalize_text(heuristic["shopify"]["title"])
+        if specific_title:
+            ai_result["shopify"]["title"] = specific_title
+            ai_result["dynamic_attributes"]["title"] = specific_title
 
     ai_result["extraction_plan"] = plan
     return _merge_primary_with_fallback(ai_result, heuristic)
